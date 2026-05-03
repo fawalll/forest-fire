@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>Simulación de Incendios Forestales — Drossel-Schwabl</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      margin: 0;
+      padding: 20px;
+      background: #1a1a1a;
+      color: #e0e0e0;
+    }
+    h1 { margin-top: 0; }
+    .layout {
+      display: grid;
+      grid-template-columns: 1fr 320px;
+      gap: 20px;
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    .panel {
+      background: #2a2a2a;
+      padding: 16px;
+      border-radius: 8px;
+    }
+    canvas {
+      display: block;
+      background: #000;
+      width: 100%;
+      height: auto;
+      image-rendering: pixelated;
+    }
+    label { display: block; margin: 10px 0 4px; font-size: 13px; color: #aaa; }
+    input[type="number"], input[type="text"] {
+      width: 100%;
+      padding: 6px 8px;
+      background: #1a1a1a;
+      color: #e0e0e0;
+      border: 1px solid #444;
+      border-radius: 4px;
+      font-family: monospace;
+    }
+    button {
+      padding: 8px 12px;
+      background: #3a7bd5;
+      color: white;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 14px;
+      margin: 4px 4px 0 0;
+    }
+    button:hover { background: #4a8be5; }
+    button:disabled { background: #555; cursor: not-allowed; }
+    button.danger { background: #c0392b; }
+    button.danger:hover { background: #d04032; }
+    .stats {
+      font-family: monospace;
+      font-size: 13px;
+      line-height: 1.7;
+    }
+    .stats b { color: #fff; }
+    #histogram {
+      max-height: 200px;
+      overflow-y: auto;
+      font-family: monospace;
+      font-size: 12px;
+      background: #1a1a1a;
+      padding: 8px;
+      border-radius: 4px;
+      margin-top: 8px;
+    }
+    .legend { font-size: 12px; margin-top: 10px; }
+    .legend span { display: inline-block; width: 12px; height: 12px; margin-right: 4px; vertical-align: middle; }
+    .err { color: #ff7070; font-size: 13px; margin-top: 8px; min-height: 18px; }
+    hr { border: none; border-top: 1px solid #444; margin: 16px 0; }
+  </style>
+</head>
+<body>
+  <h1>🔥 Simulación de Incendios Forestales</h1>
+  <p style="color:#aaa">Modelo Drossel-Schwabl. Verde = árbol, naranja = fuego, negro = vacío.</p>
+
+  <div class="layout">
+    <div class="panel">
+      <canvas id="grid" width="600" height="600"></canvas>
+      <div class="legend">
+        <span style="background:#000;border:1px solid #444"></span>vacío
+        <span style="background:#2a8f3a;margin-left:12px"></span>árbol
+        <span style="background:#ff8c1a;margin-left:12px"></span>fuego
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3 style="margin-top:0">Crear simulación</h3>
+      <label>Tamaño (20–200)</label>
+      <input id="size" type="number" value="80" min="20" max="200">
+      <label>p (crecimiento)</label>
+      <input id="p" type="number" value="0.01" step="0.001" min="0" max="1">
+      <label>f (rayo)</label>
+      <input id="f" type="number" value="0.0001" step="0.00001" min="0" max="1">
+      <button id="btn-create">Crear</button>
+      <button id="btn-delete" class="danger">Eliminar</button>
+      <div class="err" id="err-create"></div>
+
+      <hr>
+      <h3>Tiempo real (Open-Meteo)</h3>
+      <label>Ciudad</label>
+      <input id="city" type="text" value="Madrid" placeholder="ej. Madrid">
+      <button id="btn-weather">Sugerir p y f</button>
+      <div class="err" id="err-weather"></div>
+      <div class="stats" id="weather-info"></div>
+
+      <hr>
+      <h3>Control</h3>
+      <button id="btn-step">+1 paso</button>
+      <button id="btn-step10">+10 pasos</button>
+      <button id="btn-auto">▶ Auto</button>
+      <button id="btn-stop">■ Stop</button>
+      <button id="btn-patch">Aplicar p/f</button>
+
+      <hr>
+      <h3>Estadísticas</h3>
+      <div class="stats" id="stats">Sin simulación.</div>
+      <div id="histogram"></div>
+    </div>
+  </div>
+
+<script>
+// =====================================================================
+// Cliente JavaScript de la simulación.
+// Solo habla con nuestra propia API; la integración con Open-Meteo se hace
+// en el servidor (endpoint /api/weather/).
+// =====================================================================
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("grid");
+const ctx = canvas.getContext("2d");
+
+let simId = null;
+let autoTimer = null;
+
+// Lee la cookie csrftoken que Django define automáticamente.
+function getCsrf() {
+  const m = document.cookie.match(/csrftoken=([^;]+)/);
+  return m ? m[1] : "";
+}
+
+async function api(path, method = "GET", body = null) {
+  const opts = {
+    method,
+    headers: { "Content-Type": "application/json", "X-CSRFToken": getCsrf() },
+  };
+  if (body !== null) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  if (!r.ok && r.status !== 204) {
+    let detail;
+    try { detail = await r.json(); } catch { detail = await r.text(); }
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return r.status === 204 ? null : r.json();
+}
+
+function render(state) {
+  const grid = state.grid;
+  const N = grid.length;
+  const px = Math.floor(600 / N);
+  canvas.width = px * N;
+  canvas.height = px * N;
+
+  // pintamos celda a celda; con N <= 200 es perfectamente fluido
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const v = grid[i][j];
+      ctx.fillStyle = v === 0 ? "#000" : v === 1 ? "#2a8f3a" : "#ff8c1a";
+      ctx.fillRect(j * px, i * px, px, px);
+    }
+  }
+
+  $("stats").innerHTML = `
+    <div><b>id</b>: ${state.id.slice(0, 8)}…</div>
+    <div><b>tamaño</b>: ${state.size}×${state.size}</div>
+    <div><b>p</b>: ${state.p} &nbsp; <b>f</b>: ${state.f}</div>
+    <div><b>pasos</b>: ${state.steps}</div>
+    <div><b>densidad árboles</b>: ${(state.tree_density * 100).toFixed(1)}%</div>
+    <div><b>incendios totales</b>: ${
+      Object.values(state.fire_histogram).reduce((a, b) => a + b, 0)
+    }</div>
+  `;
+
+  // histograma simple en texto
+  const entries = Object.entries(state.fire_histogram).sort((a, b) => +a[0] - +b[0]);
+  $("histogram").innerHTML = entries.length
+    ? "<b>tamaño → ocurrencias</b><br>" + entries.map(([k, v]) => `${k.padStart(4)} → ${v}`).join("<br>")
+    : "<i>sin incendios todavía</i>";
+}
+
+async function refresh() {
+  if (!simId) return;
+  try { render(await api(`/api/simulations/${simId}/`)); }
+  catch (e) { console.error(e); }
+}
+
+// ----- Crear -----
+$("btn-create").onclick = async () => {
+  $("err-create").textContent = "";
+  stopAuto();
+  try {
+    const state = await api("/api/simulations/", "POST", {
+      size: +$("size").value,
+      p: +$("p").value,
+      f: +$("f").value,
+    });
+    simId = state.id;
+    render(state);
+  } catch (e) { $("err-create").textContent = e.message; }
+};
+
+// ----- Eliminar -----
+$("btn-delete").onclick = async () => {
+  if (!simId) return;
+  stopAuto();
+  try {
+    await api(`/api/simulations/${simId}/`, "DELETE");
+    simId = null;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    $("stats").textContent = "Sin simulación.";
+    $("histogram").textContent = "";
+  } catch (e) { $("err-create").textContent = e.message; }
+};
+
+// ----- Step -----
+async function step(n) {
+  if (!simId) return;
+  try { render(await api(`/api/simulations/${simId}/step/`, "POST", { steps: n })); }
+  catch (e) { $("err-create").textContent = e.message; }
+}
+$("btn-step").onclick = () => step(1);
+$("btn-step10").onclick = () => step(10);
+
+// ----- Auto -----
+function stopAuto() {
+  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+  $("btn-auto").textContent = "▶ Auto";
+}
+$("btn-auto").onclick = () => {
+  if (autoTimer) { stopAuto(); return; }
+  if (!simId) return;
+  $("btn-auto").textContent = "⏸ Pausa";
+  autoTimer = setInterval(() => step(1), 200);
+};
+$("btn-stop").onclick = stopAuto;
+
+// ----- PATCH p/f en caliente -----
+$("btn-patch").onclick = async () => {
+  if (!simId) return;
+  try {
+    const state = await api(`/api/simulations/${simId}/`, "PATCH", {
+      p: +$("p").value,
+      f: +$("f").value,
+    });
+    render(state);
+  } catch (e) { $("err-create").textContent = e.message; }
+};
+
+// ----- Open-Meteo -----
+$("btn-weather").onclick = async () => {
+  $("err-weather").textContent = "";
+  $("weather-info").textContent = "consultando…";
+  try {
+    const w = await api(`/api/weather/?city=${encodeURIComponent($("city").value)}`);
+    $("weather-info").innerHTML = `
+      <b>${w.city}</b><br>
+      ${w.temperature_c}°C · ${w.humidity_pct}% HR · ${w.wind_kmh} km/h<br>
+      sugerido → p=${w.p}, f=${w.f}
+    `;
+    $("p").value = w.p;
+    $("f").value = w.f;
+  } catch (e) {
+    $("weather-info").textContent = "";
+    $("err-weather").textContent = e.message;
+  }
+};
+</script>
+</body>
+</html>

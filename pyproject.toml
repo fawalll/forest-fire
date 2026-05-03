@@ -1,0 +1,22 @@
+[project]
+name = "forest-fire"
+version = "0.1.0"
+description = "Simulación de incendios forestales (Drossel–Schwabl) como servicio web"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "django>=5.0",
+    "djangorestframework>=3.15",
+    "numpy>=1.26",
+    "requests>=2.31",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-django>=4.8",
+]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "forest_fire.settings"
+python_files = ["test_*.py", "*_test.py"]
